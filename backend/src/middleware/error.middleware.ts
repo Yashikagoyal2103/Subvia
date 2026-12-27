@@ -179,6 +179,15 @@ if (error.message === "ACCOUNT_TYPE_NOT_ALLOWED") {
       },
     });
   }
+  if (error.message === "SUBSCRIPTION_CANCELLED") {
+  return res.status(409).json({
+    success: false,
+    error: {
+      code: "SUBSCRIPTION_CANCELLED",
+      message: "Payment cannot be made for a cancelled subscription.",
+    },
+  });
+}
 
   if (error.message === "ACTIVE_SUBSCRIPTION_EXISTS") {
     return res.status(409).json({
@@ -415,8 +424,18 @@ if (error.message === "ACCOUNT_TYPE_NOT_ALLOWED") {
       },
     });
   }
+  
 
-  if (error.message === "WEBHOOK_URL_NOT_ALLOWED") {
+  if (error.message === "WEBHOOK_ENDPOINT_NOT_FOUND") {
+    return res.status(404).json({
+      success: false,
+      error: {
+        code: "WEBHOOK_ENDPOINT_NOT_FOUND",
+        message: "Webhook endpoint not found.",
+      },
+    });
+  }
+  if (error instanceof Error && error.message === "WEBHOOK_URL_NOT_ALLOWED") {
     return res.status(400).json({
       success: false,
       error: {

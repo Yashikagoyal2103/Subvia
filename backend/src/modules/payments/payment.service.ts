@@ -287,128 +287,143 @@ export async function processPayment(
   };
 }
 
+
 export async function createPayment(
   userId: string,
   businessId: string,
   input: CreatePaymentInput,
   idempotencyKey: string
 ) {
-  const requestHash =
-    createRequestHash({
-      invoiceId:
-        input.invoiceId,
-      paymentMethod:
-        input.paymentMethod,
-      result:
-        input.result,
+  const requestHash = createRequestHash({
+    invoiceId: input.invoiceId,
+    paymentMethod: input.paymentMethod,
+    result: input.result,
+  });
+
+  return prisma.$transaction(async (tx) => {
+    const idempotency = await startIdempotency({
+      tx,
+      key: idempotencyKey,
+      userId,
+      businessId,
+      operation: "CREATE_PAYMENT",
+      requestHash,
     });
 
-  return prisma.$transaction(
-    async (tx) => {
-      const idempotency =
-        await startIdempotency({
-          tx,
-          key: idempotencyKey,
+    if (!idempotency.isNew) {
+      return idempotency.record.responseBody;
+    }
+
+    // Find the invoice without locking it so we can identify its subscription.
+    const invoiceReference = await tx.invoice.findFirst({
+      where: {
+        id: input.invoiceId,
+        customerProfile: {
           userId,
           businessId,
-          operation:
-            "CREATE_PAYMENT",
-          requestHash,
-        });
+        },
+      },
+      select: {
+        id: true,
+        subscriptionId: true,
+      },
+    });
 
-      if (!idempotency.isNew) {
-        return idempotency.record
-          .responseBody;
-      }
-
-      const lockedInvoices =
-        await tx.$queryRaw<
-          Array<{ id: string }>
-        >`
-          SELECT "Invoice"."id"
-          FROM "Invoice"
-          INNER JOIN "CustomerProfile"
-            ON "CustomerProfile"."id" =
-               "Invoice"."customerProfileId"
-          WHERE "Invoice"."id" =
-                ${input.invoiceId}
-            AND "CustomerProfile"."userId" =
-                ${userId}
-            AND "CustomerProfile"."businessId" =
-                ${businessId}
-          FOR UPDATE
-        `;
-
-      if (
-        lockedInvoices.length === 0
-      ) {
-        throw new Error(
-          "INVOICE_NOT_FOUND"
-        );
-      }
-
-      const invoice =
-        await tx.invoice.findUnique({
-          where: {
-            id: input.invoiceId,
-          },
-        });
-
-      if (!invoice) {
-        throw new Error(
-          "INVOICE_NOT_FOUND"
-        );
-      }
-
-      if (
-        invoice.status === "PAID"
-      ) {
-        throw new Error(
-          "INVOICE_ALREADY_PAID"
-        );
-      }
-
-      if (
-        invoice.status !== "OPEN"
-      ) {
-        throw new Error(
-          "INVOICE_NOT_PAYABLE"
-        );
-      }
-
-      const paymentSubscription = await tx.subscription.findUnique({
-        where: { id: invoice.subscriptionId },
-        select: { status: true, pendingPlanId: true },
-      });
-
-      if (!paymentSubscription) {
-        throw new Error("SUBSCRIPTION_NOT_FOUND");
-      }
-
-      const result = await processPayment(tx, {
-        invoiceId: invoice.id,
-        subscriptionId: invoice.subscriptionId,
-        amount: invoice.total,
-        currency: invoice.currency,
-        paymentMethod: input.paymentMethod,
-        result: input.result,
-        operation:
-          paymentSubscription.status === "ACTIVE" &&
-          paymentSubscription.pendingPlanId
-            ? "UPGRADE"
-            : undefined,
-      });
-
-      await completeIdempotency(
-        tx,
-        idempotency.record.id,
-        201,
-        result
-      );
-
-      return result;
+    if (!invoiceReference) {
+      throw new Error("INVOICE_NOT_FOUND");
     }
-  );
+
+    // Always lock Subscription before Invoice.
+    const lockedSubscriptions = await tx.$queryRaw<
+      Array<{ id: string }>
+    >`
+      SELECT "id"
+      FROM "Subscription"
+      WHERE "id" = ${invoiceReference.subscriptionId}
+      FOR UPDATE
+    `;
+
+    if (lockedSubscriptions.length === 0) {
+      throw new Error("SUBSCRIPTION_NOT_FOUND");
+    }
+
+    const lockedInvoices = await tx.$queryRaw<
+      Array<{ id: string }>
+    >`
+      SELECT "Invoice"."id"
+      FROM "Invoice"
+      INNER JOIN "CustomerProfile"
+        ON "CustomerProfile"."id" = "Invoice"."customerProfileId"
+      WHERE "Invoice"."id" = ${input.invoiceId}
+        AND "Invoice"."subscriptionId" = ${invoiceReference.subscriptionId}
+        AND "CustomerProfile"."userId" = ${userId}
+        AND "CustomerProfile"."businessId" = ${businessId}
+      FOR UPDATE
+    `;
+
+    if (lockedInvoices.length === 0) {
+      throw new Error("INVOICE_NOT_FOUND");
+    }
+
+    // Re-read the invoice after obtaining the lock.
+    const invoice = await tx.invoice.findUnique({
+      where: { id: input.invoiceId },
+    });
+
+    if (
+      !invoice ||
+      invoice.subscriptionId !== invoiceReference.subscriptionId
+    ) {
+      throw new Error("INVOICE_NOT_FOUND");
+    }
+
+    if (invoice.status === "PAID") {
+      throw new Error("INVOICE_ALREADY_PAID");
+    }
+
+    if (invoice.status !== "OPEN") {
+      throw new Error("INVOICE_NOT_PAYABLE");
+    }
+
+    const paymentSubscription = await tx.subscription.findUnique({
+      where: { id: invoice.subscriptionId },
+      select: {
+        status: true,
+        pendingPlanId: true,
+      },
+    });
+
+    if (!paymentSubscription) {
+      throw new Error("SUBSCRIPTION_NOT_FOUND");
+    }
+
+    if (paymentSubscription.status === "CANCELLED") {
+      throw new Error("SUBSCRIPTION_CANCELLED");
+    }
+
+    const result = await processPayment(tx, {
+      invoiceId: invoice.id,
+      subscriptionId: invoice.subscriptionId,
+      amount: invoice.total,
+      currency: invoice.currency,
+      paymentMethod: input.paymentMethod,
+      result: input.result,
+      operation:
+        paymentSubscription.status === "ACTIVE" &&
+        paymentSubscription.pendingPlanId
+          ? "UPGRADE"
+          : undefined,
+    });
+
+    await completeIdempotency(
+      tx,
+      idempotency.record.id,
+      201,
+      result
+    );
+
+    return result;
+  });
 }
 
 export async function getPayments(

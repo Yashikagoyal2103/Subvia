@@ -271,9 +271,12 @@ describe("Idempotency", () => {
         }
       );
 
-      expect([201, 409]).toContain(
-        second.status
+      expect(second.status).toBe(409);
+      expect((await second.json()).error.code).toBe(
+        "ACTIVE_SUBSCRIPTION_EXISTS"
       );
+
+      expect(await prisma.subscription.count()).toBe(1);
 
       /*
        * If this returns 201, it highlights the current
