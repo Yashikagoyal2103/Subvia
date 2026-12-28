@@ -1,7 +1,7 @@
-
 import "dotenv/config";
 import bcrypt from "bcrypt";
 import { prisma } from "../src/config/prisma.js";
+import { encryptWebhookSecret } from "../src/modules/webhooks/webhook-secret.js";
 
 const PASSWORD = "DemoPassword123!";
 const ADMIN_EMAIL = "seed.admin@billingos.local";
@@ -104,10 +104,14 @@ const BUSINESSES = [
 ] as const;
 
 const PLAN_TEMPLATES = [
-  { name: "Starter", multiplier: 1, description: "For individuals and small teams getting started." },
-  { name: "Growth", multiplier: 2.25, description: "For growing teams that need more capacity and automation." },
-  { name: "Pro", multiplier: 4.5, description: "For established teams with advanced requirements." },
-  { name: "Business", multiplier: 8.5, description: "For larger organizations with higher limits and support." },
+  { name: "Starter", multiplier: 1, interval: "MONTHLY", description: "Core features for individuals and small teams." },
+  { name: "Starter", multiplier: 10, interval: "YEARLY", description: "Core features billed annually with two months included." },
+  { name: "Growth", multiplier: 2.25, interval: "MONTHLY", description: "More capacity and automation for growing teams." },
+  { name: "Growth", multiplier: 22.5, interval: "YEARLY", description: "Growth features billed annually with two months included." },
+  { name: "Pro", multiplier: 4.5, interval: "MONTHLY", description: "Advanced workflows and controls for established teams." },
+  { name: "Pro", multiplier: 45, interval: "YEARLY", description: "Pro features billed annually with two months included." },
+  { name: "Business", multiplier: 8.5, interval: "MONTHLY", description: "Higher limits and priority support for larger organizations." },
+  { name: "Business", multiplier: 85, interval: "YEARLY", description: "Business features billed annually with two months included." },
 ] as const;
 
 const CUSTOMER_NAMES = [
@@ -144,6 +148,10 @@ async function nextInvoiceNumber(date: Date) {
 }
 
 async function main() {
+  if (process.env.SEED_DEMO_CONFIRM !== "YES") {
+    throw new Error("Refusing to seed. Set SEED_DEMO_CONFIRM=YES only for a dedicated demo database.");
+  }
+
   console.log("Starting Subvia demo seed...");
 
   const passwordHash = await bcrypt.hash(PASSWORD, 12);
@@ -214,6 +222,15 @@ async function main() {
         await tx.apiKey.deleteMany({ where: { businessId: { in: businessIds } } });
         await tx.webhookEndpoint.deleteMany({ where: { businessId: { in: businessIds } } });
         await tx.businessMember.deleteMany({ where: { businessId: { in: businessIds } } });
+
+        await tx.plan.deleteMany({
+          where: {
+            service: {
+              businessId: { in: businessIds },
+            },
+          },
+        });
+
         await tx.service.deleteMany({ where: { businessId: { in: businessIds } } });
         await tx.business.deleteMany({ where: { id: { in: businessIds } } });
       }
@@ -262,17 +279,15 @@ async function main() {
       const basePrice = 700 + businessIndex * 180 + serviceIndex * 140;
       const plans = [];
       for (const [planIndex, template] of PLAN_TEMPLATES.entries()) {
-        const monthly = Math.round(basePrice * template.multiplier / 100) * 100;
-        const yearly = monthly * 10;
-        const isYearly = planIndex === 3;
+        const price = Math.round((basePrice * template.multiplier) / 100) * 100;
         const plan = await prisma.plan.create({
           data: {
             serviceId: service.id,
-            name: template.name,
+            name: `${template.name} ${template.interval === "YEARLY" ? "Yearly" : "Monthly"}`,
             description: template.description,
-            price: isYearly ? yearly : monthly,
+            price,
             currency: "INR",
-            interval: isYearly ? "YEARLY" : "MONTHLY",
+            interval: template.interval,
             isActive: !(planIndex === 0 && (serviceIndex + businessIndex) % 5 === 0),
           },
         });
@@ -337,14 +352,15 @@ async function main() {
 
       const serviceA = business.services[(customerIndex + businessIndex) % business.services.length];
       const serviceB = business.services[(customerIndex + businessIndex + 2) % business.services.length];
-      const planA = serviceA.plans[customerIndex % 3];
-      const planB = serviceB.plans[(customerIndex + 1) % 3];
+      const planA = serviceA.plans[(customerIndex * 3 + businessIndex) % serviceA.plans.length];
+      const planB = serviceB.plans[(customerIndex * 5 + businessIndex + 2) % serviceB.plans.length];
 
       await createSubscriptionBundle({
         profileId: profile.id,
         business,
         plan: planA,
         createdDaysAgo: 70 - (customerIndex % 35),
+        renewalInDays: renewalInDays(planA, customerIndex, businessIndex),
         state: customerIndex % 9 === 0 ? "PERIOD_END" : "PAID",
       });
       subscriptionCounter += 1;
@@ -355,6 +371,7 @@ async function main() {
           business,
           plan: planB,
           createdDaysAgo: 45 - (customerIndex % 20),
+          renewalInDays: renewalInDays(planB, customerIndex + 3, businessIndex),
           state: customerIndex % 11 === 0 ? "FAILED" : "PAID",
         });
         subscriptionCounter += 1;
@@ -367,6 +384,7 @@ async function main() {
           business,
           plan: cancelledPlan,
           createdDaysAgo: 110,
+          renewalInDays: 0,
           state: "CANCELLED",
         });
         subscriptionCounter += 1;
@@ -394,31 +412,50 @@ async function main() {
     }
   }
 
-  // Demo webhook/API-key configuration for admin screens.
+  // Disabled webhook examples are visible in admin screens but cannot send to placeholder URLs.
+  // Secrets use the same authenticated encryption format as secrets created through the API.
   for (const business of businesses) {
     await prisma.webhookEndpoint.createMany({
       data: [
-        { businessId: business.id, url: "https://example.com/webhooks/billing", secret: `whsec_${business.id.slice(0, 16)}` },
-        { businessId: business.id, url: "https://example.com/webhooks/subscriptions", secret: `whsec_${business.id.slice(0, 12)}_sub` },
-      ],
-    });
-    await prisma.apiKey.createMany({
-      data: [
-        { businessId: business.id, name: "Production Integration", keyHash: `seed_${business.id}_production` },
-        { businessId: business.id, name: "Reporting Integration", keyHash: `seed_${business.id}_reporting` },
+        {
+          businessId: business.id,
+          url: "https://example.com/webhooks/billing",
+          secret: encryptWebhookSecret(`demo_webhook_${business.id}_billing`),
+          status: "DISABLED",
+        },
+        {
+          businessId: business.id,
+          url: "https://example.com/webhooks/subscriptions",
+          secret: encryptWebhookSecret(`demo_webhook_${business.id}_subscriptions`),
+          status: "DISABLED",
+        },
       ],
     });
   }
 
+  // API keys are intentionally not seeded: the raw key is only returned once at creation.
+  // Create a real demo key from the admin UI if you need to demonstrate API authentication.
+
   console.log("\nSubvia demo seed completed.\n");
   console.log(`Businesses: ${businesses.length}`);
   console.log(`Services: ${businesses.length * 5}`);
-  console.log(`Plans: ${businesses.length * 5 * 4}`);
+  console.log(`Plans: ${businesses.length * 5 * PLAN_TEMPLATES.length}`);
   console.log(`Customers: ${customers.length}`);
-  console.log(`Subscriptions: approximately ${subscriptionCounter} + past-due records`);
+  console.log(`Subscriptions: approximately ${subscriptionCounter} + ${businesses.length} past-due records`);
+  console.log(`Webhook endpoints: ${businesses.length * 2} (all disabled sample endpoints)`);
+  console.log("API keys: none (create a real key from the admin UI when needed)");
   console.log(`Admin login: ${ADMIN_EMAIL} / ${PASSWORD}`);
   console.log(`Customer login: ${customers[0].email} / ${PASSWORD}`);
   console.log("All seeded passwords use the same demo password.");
+}
+
+function renewalInDays(
+  plan: { interval: "MONTHLY" | "YEARLY" },
+  customerIndex: number,
+  businessIndex: number,
+) {
+  const offset = (customerIndex * 7 + businessIndex * 11) % (plan.interval === "MONTHLY" ? 25 : 300);
+  return plan.interval === "MONTHLY" ? offset + 5 : offset + 30;
 }
 
 async function createSubscriptionBundle(input: {
@@ -426,13 +463,15 @@ async function createSubscriptionBundle(input: {
   business: { id: string; taxRate: number };
   plan: { id: string; name: string; price: number; interval: "MONTHLY" | "YEARLY" };
   createdDaysAgo: number;
+  renewalInDays: number;
   state: "PAID" | "FAILED" | "PERIOD_END" | "CANCELLED";
 }) {
-  const createdAt = daysAgo(input.createdDaysAgo);
   const periodLength = input.plan.interval === "MONTHLY" ? 30 : 365;
-  const billingPeriodStart = createdAt;
-  const billingPeriodEnd = new Date(createdAt);
-  billingPeriodEnd.setUTCDate(billingPeriodEnd.getUTCDate() + periodLength);
+  const isCancelled = input.state === "CANCELLED";
+  const billingPeriodEnd = isCancelled ? daysAgo(30) : daysFromNow(input.renewalInDays);
+  const billingPeriodStart = new Date(billingPeriodEnd);
+  billingPeriodStart.setUTCDate(billingPeriodStart.getUTCDate() - periodLength);
+  const createdAt = daysAgo(Math.max(input.createdDaysAgo, Math.ceil((Date.now() - billingPeriodStart.getTime()) / 86_400_000) + 10));
 
   let status: "ACTIVE" | "PENDING" | "CANCELLED" = input.state === "FAILED" ? "PENDING" : input.state === "CANCELLED" ? "CANCELLED" : "ACTIVE";
   let cancelAtPeriodEnd = input.state === "PERIOD_END";
@@ -461,10 +500,11 @@ async function createSubscriptionBundle(input: {
   const subtotal = input.plan.price;
   const taxAmount = Math.round(subtotal * input.business.taxRate / 100);
   const total = subtotal + taxAmount;
-  const invoiceDate = new Date(createdAt);
+  const invoiceDate = new Date(billingPeriodStart);
+  const paymentAt = new Date(invoiceDate.getTime() + 60 * 60 * 1000);
   const invoiceNumber = await nextInvoiceNumber(invoiceDate);
   const invoiceStatus = input.state === "FAILED" ? "OPEN" : "PAID";
-  const paidAt = invoiceStatus === "PAID" ? new Date(createdAt.getTime() + 60 * 60 * 1000) : null;
+  const paidAt = invoiceStatus === "PAID" ? paymentAt : null;
 
   const invoice = await prisma.invoice.create({
     data: {
@@ -478,7 +518,7 @@ async function createSubscriptionBundle(input: {
       taxAmount,
       total,
       issuedAt: invoiceDate,
-      dueAt: new Date(createdAt.getTime() + 7 * 24 * 60 * 60 * 1000),
+      dueAt: new Date(invoiceDate.getTime() + 7 * 24 * 60 * 60 * 1000),
       paidAt,
       createdAt: invoiceDate,
       items: {
@@ -501,7 +541,7 @@ async function createSubscriptionBundle(input: {
         status: "SUCCESS",
         paymentMethod: "DEMO",
         transactionId: `seed_tx_${invoice.id}`,
-        createdAt: paidAt ?? invoiceDate,
+        createdAt: paidAt ?? paymentAt,
       },
     });
   } else {
@@ -513,7 +553,7 @@ async function createSubscriptionBundle(input: {
         status: "FAILED",
         paymentMethod: "DEMO",
         failureReason: "Simulated payment failure.",
-        createdAt: new Date(invoiceDate.getTime() + 60 * 60 * 1000),
+        createdAt: paymentAt,
       },
     });
   }
@@ -521,7 +561,7 @@ async function createSubscriptionBundle(input: {
   await prisma.subscriptionEvent.createMany({
     data: [
       { subscriptionId: subscription.id, type: "CREATED", metadata: { source: "demo-seed" }, createdAt },
-      { subscriptionId: subscription.id, type: input.state === "FAILED" ? "PAYMENT_FAILED" : "PAYMENT_SUCCEEDED", metadata: { invoiceId: invoice.id, source: "demo-seed" }, createdAt: new Date(createdAt.getTime() + 60 * 60 * 1000) },
+      { subscriptionId: subscription.id, type: input.state === "FAILED" ? "PAYMENT_FAILED" : "PAYMENT_SUCCEEDED", metadata: { invoiceId: invoice.id, source: "demo-seed" }, createdAt: paymentAt },
       ...(input.state === "PERIOD_END" ? [{ subscriptionId: subscription.id, type: "CANCEL_REQUESTED" as const, metadata: { mode: "PERIOD_END", source: "demo-seed" }, createdAt: new Date() }] : []),
       ...(input.state === "CANCELLED" ? [{ subscriptionId: subscription.id, type: "CANCELLED" as const, metadata: { mode: "IMMEDIATE", source: "demo-seed" }, createdAt: cancelledAt ?? new Date() }] : []),
     ],
@@ -529,8 +569,8 @@ async function createSubscriptionBundle(input: {
 }
 
 async function createPastDueBundle(profileId: string, business: { id: string; taxRate: number }, plan: { id: string; name: string; price: number; interval: "MONTHLY" | "YEARLY" }) {
-  const periodStart = new Date("2026-08-01T10:00:00Z");
-  const periodEnd = new Date("2026-09-01T10:00:00Z");
+  const periodStart = daysAgo(45);
+  const periodEnd = daysAgo(15);
   const subscription = await prisma.subscription.create({
     data: {
       customerProfileId: profileId,
@@ -559,7 +599,7 @@ async function createPastDueBundle(profileId: string, business: { id: string; ta
       taxAmount,
       total: subtotal + taxAmount,
       issuedAt: periodEnd,
-      dueAt: daysFromNow(-5),
+      dueAt: daysAgo(5),
       createdAt: periodEnd,
       items: { create: { description: `${plan.name} renewal`, quantity: 1, unitPrice: subtotal, amount: subtotal } },
     },
@@ -572,13 +612,13 @@ async function createPastDueBundle(profileId: string, business: { id: string; ta
       status: "FAILED",
       paymentMethod: "DEMO",
       failureReason: "Renewal payment failed during demo seed.",
-      createdAt: daysFromNow(-4),
+      createdAt: daysAgo(4),
     },
   });
   await prisma.subscriptionEvent.createMany({
     data: [
       { subscriptionId: subscription.id, type: "CREATED", metadata: { source: "demo-seed" }, createdAt: periodStart },
-      { subscriptionId: subscription.id, type: "PAYMENT_FAILED", metadata: { invoiceId: invoice.id, source: "demo-seed" }, createdAt: daysFromNow(-4) },
+      { subscriptionId: subscription.id, type: "PAYMENT_FAILED", metadata: { invoiceId: invoice.id, source: "demo-seed" }, createdAt: daysAgo(4) },
     ],
   });
 }
@@ -599,4 +639,3 @@ main()
   .finally(async () => {
     await prisma.$disconnect();
   });
-

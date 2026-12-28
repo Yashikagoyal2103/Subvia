@@ -44,23 +44,27 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
   throw new Error("PORT must be a valid TCP port");
 }
 
+const recurringBillingMode =
+  process.env.RECURRING_BILLING_MODE ?? "internal";
+
+if (
+  recurringBillingMode !== "internal" &&
+  recurringBillingMode !== "external"
+) {
+  throw new Error(
+    "RECURRING_BILLING_MODE must be internal or external",
+  );
+}
+
 export const env = {
   JWT_SECRET: requiredSecret("JWT_SECRET"),
-
-  INTERNAL_BILLING_SECRET: requiredSecret(
-    "INTERNAL_BILLING_SECRET",
-  ),
-
-  ACCESS_TOKEN_EXPIRES_IN:
-    process.env.ACCESS_TOKEN_EXPIRES_IN ?? "15m",
-
+  INTERNAL_BILLING_SECRET: requiredSecret("INTERNAL_BILLING_SECRET"),
+  ACCESS_TOKEN_EXPIRES_IN: process.env.ACCESS_TOKEN_EXPIRES_IN ?? "15m",
   REFRESH_TOKEN_EXPIRES_DAYS: refreshTokenExpiresDays,
-
   PORT: port,
-
+  RECURRING_BILLING_MODE: recurringBillingMode,
   FRONTEND_URL: frontendUrl,
   API_KEY_MAX_LIFETIME_DAYS: apiKeyMaxLifetimeDays,
   WEBHOOK_SECRET_ENCRYPTION_KEY: webhookSecretEncryptionKey,
 };
-
 

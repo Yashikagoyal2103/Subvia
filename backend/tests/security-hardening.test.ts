@@ -7,6 +7,21 @@ import { registerAndLogin, createBusiness, request } from "./helpers.js";
 import { decryptWebhookSecret, encryptWebhookSecret } from "../src/modules/webhooks/webhook-secret.js";
 
 describe("security and reliability hardening", () => {
+  it("returns liveness status without requiring a database query", async () => {
+    const response = await request("/api/v1/health/live");
+
+    expect(response.status).toBe(200);
+
+    const body = await response.json();
+
+    expect(body).toEqual({
+      success: true,
+      data: {
+        message: "API process is alive",
+      },
+    });
+  });
+
   it("returns database-aware health status", async () => {
     const response = await request("/api/v1/health");
     expect(response.status).toBe(200);

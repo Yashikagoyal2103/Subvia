@@ -39,6 +39,15 @@ app.use(
   })
 );
 
+app.get("/api/v1/health/live", (_req, res) => {
+  return res.status(200).json({
+    success: true,
+    data: {
+      message: "API process is alive",
+    },
+  });
+});
+
 app.get("/api/v1/health", async (_req, res) => {
   try {
     await prisma.$queryRaw`SELECT 1`;

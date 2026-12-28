@@ -25,7 +25,15 @@ export function startServer() {
     console.log(`Server running on http://localhost:${env.PORT}`);
 
     startWebhookWorker();
-    startRecurringBillingWorker();
+
+    if (env.RECURRING_BILLING_MODE === "internal") {
+      startRecurringBillingWorker();
+    } else {
+      console.log(
+        "Recurring billing is managed by an external scheduler.",
+      );
+    }
+
     startMaintenanceWorker();
   });
 
